@@ -25,14 +25,14 @@ jobs:
     name: SonarQube Cloud
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Exchanged for a short-lived SonarQube Cloud token
 
     # Deliberately its own workflow rather than a step in the coverage job:
     # this reports to an external service that can be down, mid-migration, or
     # simply not have the project provisioned yet. Isolating it means none of
     # that can block the required Coverage check.
-    env:
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-
     steps:
       - name: Harden the runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -64,9 +64,13 @@ jobs:
       - name: Generate coverage
         run: vendor/bin/phpunit --testsuite Unit --coverage-clover coverage.xml
 
+      # Fork pull requests get no OIDC token, so the scan is skipped for them.
+      - name: Authenticate to SonarQube Cloud (OIDC)
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+
       - name: SonarQube scan
-        if: env.SONAR_TOKEN != ''
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v8
         env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
