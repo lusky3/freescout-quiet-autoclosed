@@ -13,6 +13,13 @@ namespace Modules\QuietAutoClosed\Services;
  * The rule, in one sentence: silence a "new conversation" alert when the
  * conversation is already closed *and* an automatic workflow is what closed
  * it.
+ *
+ * Core 1.8.236 added a second event type, EVENT_TYPE_USER_MOVED, which reuses
+ * the same EVENT_NEW_CONVERSATION event list. It tells users that a ticket
+ * has been moved into their mailbox. That alert is silenced only when, on top
+ * of the rule above, the latest move was also made by the workflow user: a
+ * workflow that moves and closes a ticket on arrival stays quiet, while a
+ * person moving a workflow-closed ticket must still be announced.
  */
 class SuppressionDecider
 {
@@ -37,26 +44,44 @@ class SuppressionDecider
     private $newConversationEvent;
 
     /**
-     * Decisions already made this pass, keyed by conversation id.
+     * Reads who made the latest move of a conversation. Given a conversation
+     * id, returns an array with one boolean key:
      *
-     * Both hooks ask the same question about the same conversation during a
-     * single Subscription::processEvents() pass, and the answer cannot change
-     * within that pass - workflows have already run by then. The provider
-     * flushes this at the end of each pass, so it never grows past the
-     * conversations handled in one batch.
+     *   moved_by_workflow - the newest "moved from mailbox" record was made
+     *                       by the workflow pseudo-user
      *
-     * @var array<int, bool>
+     * Null on cores that have no move event (1.8.232), in which case moves
+     * are never suppressed.
+     *
+     * @var callable|null
+     */
+    private $readMover;
+
+    /**
+     * Decisions already made this pass, keyed by kind and conversation id
+     * ("new:42", "moved:42").
+     *
+     * The answer cannot change within a single Subscription::processEvents()
+     * pass - workflows have already run by then. The kind is part of the key
+     * because an arrival and a move of the same conversation can occur in one
+     * pass with different answers, so neither may reuse the other's verdict.
+     * The provider flushes this at the end of each pass, so it never grows
+     * past the conversations handled in one batch.
+     *
+     * @var array<string, bool>
      */
     private $memo = [];
 
     /**
-     * @param callable $readState
-     * @param int      $newConversationEvent
+     * @param callable      $readState
+     * @param int           $newConversationEvent
+     * @param callable|null $readMover
      */
-    public function __construct(callable $readState, $newConversationEvent)
+    public function __construct(callable $readState, $newConversationEvent, ?callable $readMover = null)
     {
         $this->readState = $readState;
         $this->newConversationEvent = (int) $newConversationEvent;
+        $this->readMover = $readMover;
     }
 
     /**
@@ -74,6 +99,52 @@ class SuppressionDecider
      */
     public function shouldSuppress($events, $conversation)
     {
+        return $this->decide('new', $events, $conversation, function ($conversation_id) {
+            return $this->isWorkflowClosed($conversation_id);
+        });
+    }
+
+    /**
+     * Should the recipients of a "ticket moved to your mailbox" alert be
+     * dropped?
+     *
+     * Only when the conversation is workflow-closed *and* the latest move was
+     * made by the workflow user. The mover is read only once the first
+     * condition holds, so a move of an open or human-closed conversation
+     * costs no more than the state read. A missing mover reader, a missing
+     * move record or any failure all mean "notify".
+     *
+     * @param mixed $events
+     * @param mixed $conversation
+     *
+     * @return bool
+     */
+    public function shouldSuppressMoved($events, $conversation)
+    {
+        if ($this->readMover === null) {
+            return false;
+        }
+
+        return $this->decide('moved', $events, $conversation, function ($conversation_id) {
+            return $this->isWorkflowClosed($conversation_id) && $this->isMovedByWorkflow($conversation_id);
+        });
+    }
+
+    /**
+     * Shared guard and memo for both decisions.
+     *
+     * Deliberately conservative, as above. A failed read records nothing: it
+     * is retried on the next call and until then the notification goes out.
+     *
+     * @param string   $kind
+     * @param mixed    $events
+     * @param mixed    $conversation
+     * @param callable $verdict
+     *
+     * @return bool
+     */
+    private function decide($kind, $events, $conversation, callable $verdict)
+    {
         $conversation_id = $this->conversationId($conversation);
 
         // Both guards are checked before touching the database: an
@@ -85,37 +156,43 @@ class SuppressionDecider
             return false;
         }
 
-        if (!array_key_exists($conversation_id, $this->memo)) {
-            $this->remember($conversation_id);
+        $key = $kind . ':' . $conversation_id;
+
+        if (!array_key_exists($key, $this->memo)) {
+            try {
+                $this->memo[$key] = (bool) $verdict($conversation_id);
+            } catch (\Throwable $e) {
+                return false;
+            }
         }
 
-        // Still absent means the state read failed. That answer is not cached
-        // - the next pass retries it - and until then the notification goes
-        // out, which is the safe direction.
-        return $this->memo[$conversation_id] ?? false;
+        return $this->memo[$key];
     }
 
     /**
-     * Read a conversation's state once and record the verdict.
-     *
-     * A failure deliberately records nothing: a transient database error must
-     * not pin a "notify" answer for the rest of the pass.
-     *
      * @param int $conversation_id
      *
-     * @return void
+     * @return bool
      */
-    private function remember($conversation_id)
+    private function isWorkflowClosed($conversation_id)
     {
-        try {
-            $state = call_user_func($this->readState, $conversation_id);
-        } catch (\Throwable $e) {
-            return;
-        }
+        $state = call_user_func($this->readState, $conversation_id);
 
-        $this->memo[$conversation_id] = is_array($state)
+        return is_array($state)
             && !empty($state['closed'])
             && !empty($state['closed_by_workflow']);
+    }
+
+    /**
+     * @param int $conversation_id
+     *
+     * @return bool
+     */
+    private function isMovedByWorkflow($conversation_id)
+    {
+        $mover = call_user_func($this->readMover, $conversation_id);
+
+        return is_array($mover) && !empty($mover['moved_by_workflow']);
     }
 
     /**

@@ -36,20 +36,31 @@ Someone [asked for this upstream](https://github.com/freescout-help-desk/freesco
 
 It drops the recipients for that one alert, at the point the pipeline picks them: inside `Subscription::processEvents()`, which runs well after the workflow.
 
-Two filters:
+One filter:
 
 | Hook | Where | Why |
 | --- | --- | --- |
-| `subscription.subscriptions` | `app/Subscription.php:254` | cuts the core recipients |
-| `subscription.users_to_notify` | `app/Subscription.php:303` | registered at priority 50 so it runs last, after modules like Mentions add their own |
+| `subscription.users_to_notify` | `app/Subscription.php:303` | registered at priority 50 so it runs last, after modules like Mentions add their own. It receives `$event_type`, which is the only way to tell an arrival from a move |
+
+There used to be a second filter, `subscription.subscriptions`. It was removed because it receives no event type, so it could not tell a new conversation from one a person had moved to another mailbox.
 
 Emptying the recipient list covers **every medium at once**: email, browser push, the notifications menu, and MobileNotifications, which reads the same `$notify` array via `subscription.process_events`. There's no per-channel interception to keep in sync.
 
 A notification is suppressed only when **all three** hold:
 
-1. the event is `EVENT_NEW_CONVERSATION`, and
+1. the event type is `EVENT_TYPE_NEW` (a new conversation arrived), or `EVENT_TYPE_USER_MOVED` where the latest move was made by the workflow user (see below), and
 2. the conversation is `STATUS_CLOSED` when recipients are picked, and
 3. its `closed_by_user_id` is the Workflows module's pseudo-user (`fsworkflow@example.org`).
+
+| Event type | Condition | Result |
+| --- | --- | --- |
+| `EVENT_TYPE_NEW` | closed by workflow | suppress |
+| `EVENT_TYPE_USER_MOVED` | closed by workflow, latest move made by the workflow user | suppress |
+| `EVENT_TYPE_USER_MOVED` | closed by workflow, latest move made by a person | notify |
+| `EVENT_TYPE_USER_MOVED` | mover unknown, no move record, or any error | notify |
+| anything else | | notify, at no query cost |
+
+FreeScout 1.8.236 added `EVENT_TYPE_USER_MOVED`, raised by `Conversation::moveToMailbox()` to tell users who could not see the original mailbox that a ticket has arrived in theirs. Core gives it the same `[EVENT_NEW_CONVERSATION]` event list as a real arrival. A workflow that moves and closes a ticket on arrival stays quiet, but if a *person* moves a workflow-closed ticket the alert is sent. The mover is the `created_by_user_id` of the newest `Thread` row with `action_type = 3` (`ACTION_TYPE_MOVED_FROM_MAILBOX`) for the conversation, picked by `id` rather than `created_at` because `created_at` has one-second resolution and a close and a move can tie. That query runs only for a move of an already workflow-closed conversation. Whether the Workflows module's move action passes its pseudo-user to `moveToMailbox()` is an assumption (the module is proprietary); if it does not, the mover is not recognised and the alert is sent, which is the safe direction. On 1.8.232 the constant does not exist, so it is looked up with `defined()` and the module behaves as before.
 
 Condition 3 is worth explaining, because the obvious alternative is wrong. Workflows writes a line-item thread with `action_type = 201` whenever an automatic workflow runs, for *any* action, including a bare "add tag". Matching on that would silence tickets a workflow merely touched and a human closed. On the install this was developed against, 704 closed conversations carried a `201` thread while only 702 had actually been closed by a workflow; the other two were human-closed, and matching on `201` would have hidden them. `Conversation::setStatus()` records who closed a conversation, and the workflow close action passes its own pseudo-user, so `closed_by_user_id` answers the question exactly.
 
@@ -61,7 +72,7 @@ The bias is deliberate. A missing conversation, a malformed event list, a databa
 
 FreeScout with the [Workflows module](https://freescout.net/module/workflows/). Without it this module does nothing at all, deliberately so: `module.json` does **not** declare `requiredModules: {"workflows": ...}`, because that would stop this module from *installing* without Workflows rather than letting it install and stay inert. Don't add that field. It would break the degrade-to-no-op behaviour described above.
 
-Verified against **FreeScout 1.8.232**, which `module.json`'s `requiredAppVersion` also names. Every official module (Workflows, SpamFilter, MobileNotifications, Mentions) uses that field the same way, so core can warn an admin before activation on an older install instead of letting the module silently do nothing. What it actually depends on is the `subscription.subscriptions` and `subscription.users_to_notify` filters plus `Conversation.closed_by_user_id`, all long-standing core; a test pins the README line and `requiredAppVersion` together so the two can't drift apart unnoticed.
+Verified against **FreeScout 1.8.232**, which `module.json`'s `requiredAppVersion` also names. Every official module (Workflows, SpamFilter, MobileNotifications, Mentions) uses that field the same way, so core can warn an admin before activation on an older install instead of letting the module silently do nothing. What it actually depends on is the `subscription.users_to_notify` filter plus `Conversation.closed_by_user_id`, all long-standing core; a test pins the README line and `requiredAppVersion` together so the two can't drift apart unnoticed.
 
 The module's own code is conservative PHP with no version-specific syntax. `composer.json` declares `^8.2` because that's what CI covers (8.2 through 8.5, the last being what current FreeScout images ship); it's a development constraint, not an install requirement, and nothing evaluates it at install time.
 
@@ -109,26 +120,21 @@ if (!$conv) {
     $P = \Modules\QuietAutoClosed\Providers\QuietAutoClosedServiceProvider::class;
     $thread = \App\Thread::where('conversation_id', $conv->id)->first();
 
-    // Expect an empty collection: recipients dropped.
-    $P::flushCache();
-    \Eventy::filter('subscription.subscriptions', collect(['x']), $conv,
-        [\App\Subscription::EVENT_NEW_CONVERSATION], null)->count();
-
-    // Expect 1: a reply on the same conversation still notifies.
-    $P::flushCache();
-    \Eventy::filter('subscription.subscriptions', collect(['x']), $conv,
-        [\App\Subscription::EVENT_CUSTOMER_REPLIED_TO_MY], null)->count();
-
-    // Expect []: the second hook agrees.
+    // Expect []: recipients dropped.
     $P::flushCache();
     \Eventy::filter('subscription.users_to_notify', ['x'],
         \App\Subscription::EVENT_TYPE_NEW, [\App\Subscription::EVENT_NEW_CONVERSATION], $thread);
+
+    // Expect ['x']: a reply on the same conversation still notifies.
+    $P::flushCache();
+    \Eventy::filter('subscription.users_to_notify', ['x'],
+        \App\Subscription::EVENT_TYPE_CUSTOMER_REPLIED, [\App\Subscription::EVENT_CUSTOMER_REPLIED_TO_MY], $thread);
 }
 ```
 
 `flushCache()` between steps matters: decisions are memoized per conversation for the length of a notification pass, so without it you'll see the first answer repeated.
 
-For the negative case, repeat the first call with a conversation you closed by hand (`closed_by_user_id` set to a real user) and with an open one. Both should come back with `['x']` intact.
+For the negative case, repeat the first call with a conversation you closed by hand (`closed_by_user_id` set to a real user) and with an open one. Both should come back with `['x']` intact. To check a move, call the same hook with `\App\Subscription::EVENT_TYPE_USER_MOVED` (FreeScout 1.8.236 and later): it returns `[]` only if the latest `action_type = 3` thread on the conversation was created by the workflow user.
 
 ## Uninstall / disable
 
