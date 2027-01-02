@@ -184,6 +184,9 @@ class QuietAutoClosedServiceProvider extends ServiceProvider
                 Subscription::EVENT_NEW_CONVERSATION,
                 function ($conversation_id) {
                     return self::readMover($conversation_id);
+                },
+                function (\Throwable $e) {
+                    self::logFailure($e);
                 }
             );
         }

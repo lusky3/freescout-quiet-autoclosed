@@ -73,12 +73,26 @@ class SuppressionDecider
     private $memo = [];
 
     /**
+     * Called with the \Throwable when a read fails and the decision fails
+     * open. Optional; a failure of the callback itself is ignored.
+     *
+     * @var callable|null
+     */
+    private $onFailure;
+
+    /**
      * @param callable      $readState
      * @param int           $newConversationEvent
      * @param callable|null $readMover
+     * @param callable|null $onFailure
      */
-    public function __construct(callable $readState, $newConversationEvent, ?callable $readMover = null)
-    {
+    public function __construct(
+        callable $readState,
+        $newConversationEvent,
+        ?callable $readMover = null,
+        ?callable $onFailure = null
+    ) {
+        $this->onFailure = $onFailure;
         $this->readState = $readState;
         $this->newConversationEvent = (int) $newConversationEvent;
         $this->readMover = $readMover;
@@ -162,11 +176,31 @@ class SuppressionDecider
             try {
                 $this->memo[$key] = (bool) $verdict($conversation_id);
             } catch (\Throwable $e) {
+                $this->reportFailure($e);
+
                 return false;
             }
         }
 
         return $this->memo[$key];
+    }
+
+    /**
+     * @param \Throwable $e
+     *
+     * @return void
+     */
+    private function reportFailure(\Throwable $e)
+    {
+        if ($this->onFailure === null) {
+            return;
+        }
+
+        try {
+            call_user_func($this->onFailure, $e);
+        } catch (\Throwable $ignored) {
+            // Reporting must never be the thing that breaks notifications.
+        }
     }
 
     /**

@@ -471,7 +471,7 @@ class ProviderHooksTest extends TestCase
 
         $this->assertSame(['recipient'], $this->moved($conversation));
         $this->assertSame(3, FakeDb::$reads);
-        $this->assertSame([], \Log::$errors, 'The decider swallows a failed read itself.');
+        $this->assertCount(1, \Log::$errors, 'The failed read is logged once.');
     }
 
     public function test_a_failed_mover_query_is_retried_not_cached(): void
