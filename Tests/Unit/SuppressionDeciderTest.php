@@ -255,4 +255,122 @@ class SuppressionDeciderTest extends TestCase
 
         $this->assertSame(1, $this->reads);
     }
+
+    // -- Moves ------------------------------------------------------------
+
+    /**
+     * @var int Number of times the injected mover reader was invoked.
+     */
+    private $moverReads = 0;
+
+    private function moveDecider(array $state, $mover): SuppressionDecider
+    {
+        $this->reads = 0;
+        $this->moverReads = 0;
+
+        return new SuppressionDecider(function () use ($state) {
+            $this->reads++;
+
+            return $state;
+        }, self::NEW_CONVERSATION, function () use ($mover) {
+            $this->moverReads++;
+
+            if ($mover instanceof \Throwable) {
+                throw $mover;
+            }
+
+            return $mover;
+        });
+    }
+
+    public function test_suppresses_a_move_by_the_workflow_of_a_workflow_closed_conversation(): void
+    {
+        $decider = $this->moveDecider($this->closedByWorkflow(), ['moved_by_workflow' => true]);
+
+        $this->assertTrue($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation()));
+    }
+
+    public function test_keeps_a_move_by_a_person(): void
+    {
+        $decider = $this->moveDecider($this->closedByWorkflow(), ['moved_by_workflow' => false]);
+
+        $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation()));
+    }
+
+    public function test_keeps_a_move_when_the_mover_reader_returns_something_unexpected(): void
+    {
+        foreach ([null, [], 'x', false] as $mover) {
+            $decider = $this->moveDecider($this->closedByWorkflow(), $mover);
+
+            $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation()));
+        }
+    }
+
+    public function test_keeps_a_move_when_the_mover_reader_throws(): void
+    {
+        $decider = $this->moveDecider($this->closedByWorkflow(), new \RuntimeException('gone away'));
+
+        $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation()));
+    }
+
+    public function test_does_not_read_the_mover_unless_the_conversation_is_workflow_closed(): void
+    {
+        $states = [
+            ['closed' => false, 'closed_by_workflow' => false],
+            ['closed' => false, 'closed_by_workflow' => true],
+            ['closed' => true, 'closed_by_workflow' => false],
+            [],
+        ];
+
+        foreach ($states as $state) {
+            $decider = $this->moveDecider($state, ['moved_by_workflow' => true]);
+
+            $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation()));
+            $this->assertSame(0, $this->moverReads);
+        }
+    }
+
+    public function test_never_suppresses_a_move_without_a_mover_reader(): void
+    {
+        $decider = $this->decider($this->closedByWorkflow());
+
+        $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation()));
+        $this->assertSame(0, $this->reads);
+    }
+
+    public function test_keeps_a_move_for_unrelated_events_or_a_bad_conversation_without_reading(): void
+    {
+        $decider = $this->moveDecider($this->closedByWorkflow(), ['moved_by_workflow' => true]);
+
+        $this->assertFalse($decider->shouldSuppressMoved([self::CUSTOMER_REPLIED], $this->conversation()));
+        $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], null));
+        $this->assertSame(0, $this->reads);
+        $this->assertSame(0, $this->moverReads);
+    }
+
+    public function test_an_arrival_and_a_move_of_one_conversation_keep_separate_verdicts(): void
+    {
+        $decider = $this->moveDecider($this->closedByWorkflow(), ['moved_by_workflow' => false]);
+
+        $this->assertTrue($decider->shouldSuppress([self::NEW_CONVERSATION], $this->conversation(7)));
+        $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation(7)));
+        $this->assertTrue($decider->shouldSuppress([self::NEW_CONVERSATION], $this->conversation(7)));
+        $this->assertFalse($decider->shouldSuppressMoved([self::NEW_CONVERSATION], $this->conversation(7)));
+        $this->assertSame(1, $this->moverReads, 'The move verdict is memoized too.');
+    }
+
+    public function test_a_failed_read_is_not_memoized(): void
+    {
+        $calls = 0;
+        $decider = new SuppressionDecider(function () use (&$calls) {
+            if (++$calls === 1) {
+                throw new \RuntimeException('gone away');
+            }
+
+            return ['closed' => true, 'closed_by_workflow' => true];
+        }, self::NEW_CONVERSATION);
+
+        $this->assertFalse($decider->shouldSuppress([self::NEW_CONVERSATION], $this->conversation()));
+        $this->assertTrue($decider->shouldSuppress([self::NEW_CONVERSATION], $this->conversation()));
+    }
 }

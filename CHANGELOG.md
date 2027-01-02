@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A person moving a workflow-closed ticket to another mailbox no longer has
+  the alert silenced. FreeScout 1.8.236 added `EVENT_TYPE_USER_MOVED`, which
+  core maps to the same `[EVENT_NEW_CONVERSATION]` event list as an arrival, and
+  the old `subscription.subscriptions` filter could not tell the two apart. That
+  filter is removed; `subscription.users_to_notify`, which receives the event
+  type, is now the only decision point. A move made by the workflow user itself
+  (a workflow that moves and closes on arrival) stays quiet. Any doubt about the
+  mover fails open to "notify". Still works on 1.8.232, which has no such event.
+
 ## [1.0.3] - 2026-09-04
 
 Documentation only. No runtime code changed since 1.0.2; `Providers/`,
